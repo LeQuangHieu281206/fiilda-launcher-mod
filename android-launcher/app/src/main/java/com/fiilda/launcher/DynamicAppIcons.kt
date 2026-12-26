@@ -541,6 +541,20 @@ internal fun independentLauncherDrawable(
 internal class DynamicIconImageView(context: Context) : ImageView(context) {
     private var boundAppId: String? = null
     private var boundSource: Drawable? = null
+    private var staticLoad: Job? = null
+
+    private fun loadStaticIcon() {
+        val source = boundSource as? DeferredTileIcon ?: return
+        if (!isAttachedToWindow || drawable !== source || staticLoad?.isActive == true) return
+        val scope = loadScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            .also { loadScope = it }
+        staticLoad = scope.launch {
+            val loaded = source.load() ?: context.packageManager.defaultActivityIcon
+            if (isActive && boundSource === source && isAttachedToWindow) {
+                setImageDrawable(independentLauncherDrawable(loaded, resources))
+            }
+        }
+    }
     private var boundSpec: DynamicAppIconSpec? = null
     private var dynamicDrawable: Drawable? = null
     private var dynamicStateKey: Long = Long.MIN_VALUE
@@ -573,6 +587,7 @@ internal class DynamicIconImageView(context: Context) : ImageView(context) {
         if (boundAppId == appId && boundSource === source && boundSpec === spec) return
         DynamicIconTicker.unregister(this)
         boundAppId = appId
+        staticLoad?.cancel()
         boundSource = source
         boundSpec = spec
         dynamicStateKey = Long.MIN_VALUE
@@ -591,7 +606,8 @@ internal class DynamicIconImageView(context: Context) : ImageView(context) {
         if (boundSpec != null && dynamicDrawable != null) {
             dynamicStateKey = boundSpec!!.stateKey(now)
         }
-        setImageDrawable(nextDrawable)
+        setImageDrawable(if (source is DeferredTileIcon) source else nextDrawable)
+        loadStaticIcon()
         syncTickerRegistration()
     }
 
@@ -697,6 +713,7 @@ internal class DynamicIconImageView(context: Context) : ImageView(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        loadStaticIcon()
         viewTreeObserver.addOnGlobalLayoutListener(globalLayoutListener)
         viewTreeObserver.addOnScrollChangedListener(scrollChangedListener)
         attachLifecycleOwner()

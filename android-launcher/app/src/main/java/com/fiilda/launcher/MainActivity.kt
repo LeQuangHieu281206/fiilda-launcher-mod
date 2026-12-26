@@ -296,8 +296,23 @@ class MainActivity : ComponentActivity() {
             knownProfiles = profiles
             requestLauncherAppsRefresh(catalogChanged = true)
         } else {
+            // Resume can fan out to shortcut, notification and widget queries. Allow
+            // the current Home traversal to finish before invalidating those consumers.
+            window.decorView.postOnAnimation(scheduleResumeRefresh)
+        }
+    }
+
+    private val refreshAfterFrame = Runnable {
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             externalWidgetLifecycleRefresh.value++
         }
+    }
+    private val scheduleResumeRefresh = Runnable { window.decorView.post(refreshAfterFrame) }
+
+    override fun onPause() {
+        window.decorView.removeCallbacks(scheduleResumeRefresh)
+        window.decorView.removeCallbacks(refreshAfterFrame)
+        super.onPause()
     }
 
     private fun launcherProfiles(): Set<UserHandle> =

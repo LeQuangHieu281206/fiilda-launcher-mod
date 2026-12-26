@@ -712,8 +712,15 @@ internal fun FiiLDALauncher(
         key1 = context,
         key2 = appCatalogRefreshToken,
     ) {
+        val initial = value == null
         value = withContext(Dispatchers.Default) {
-            queryLaunchableApps(context)
+            val ids = if (initial) readFavoriteIds(context).orEmpty().toSet() else emptySet()
+            queryLaunchableApps(context, ids) { home ->
+                withContext(Dispatchers.Main.immediate) {
+                    // Never let a partial snapshot prune favorites edited during startup.
+                    if (value == null && readFavoriteIds(context)?.toSet() == ids) value = home
+                }
+            }
         }
     }
 
@@ -731,12 +738,8 @@ internal fun FiiLDALauncher(
         }
     }
 
-    // App packages can change while this Activity instance remains alive. Tie the query to the
-    // Activity's lifecycle refresh token so a newly installed launcher activity becomes searchable
-    // without replaying the persisted home/favorite migration. The first completed pass also
-    // performs the complete launcher-state load; subsequent passes intentionally update only the
-    // app catalog.
-    LaunchedEffect(queriedApps, lifecycleRefreshToken) {
+    // Only a failed or unfinished layout migration needs a retry on resume.
+    LaunchedEffect(queriedApps, if (launcherStateLoaded) null else lifecycleRefreshToken) {
         val apps = queriedApps ?: return@LaunchedEffect
         installedApps = apps
         if (launcherStateLoaded) return@LaunchedEffect

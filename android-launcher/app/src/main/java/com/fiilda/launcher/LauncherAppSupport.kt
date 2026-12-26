@@ -225,8 +225,13 @@ internal class LaunchableAppIconColorCache<Value> {
         }
     }
 
+    private val changedPackages = mutableSetOf<String>()
+
+    fun pendingChanges(): Set<String> = synchronized(this) { changedPackages.toSet() }
+
     fun invalidatePackage(packageName: String) {
         synchronized(this) {
+            changedPackages += packageName
             invalidationGeneration += 1L
             val iterator = entries.keys.iterator()
             while (iterator.hasNext()) {
@@ -242,6 +247,7 @@ internal class LaunchableAppIconColorCache<Value> {
         query: LaunchableAppIconCacheQuery,
     ): Boolean = synchronized(this) {
         if (!isCurrentLocked(query)) return@synchronized false
+        changedPackages.clear()
         val iterator = entries.keys.iterator()
         while (iterator.hasNext()) {
             if (iterator.next() !in activeKeys) iterator.remove()
@@ -345,7 +351,11 @@ private fun iconTileColorForDrawable(
     }
 }
 
-internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> {
+internal suspend fun queryLaunchableApps(
+    context: Context,
+    homeIds: Set<String> = emptySet(),
+    onHomeReady: suspend (List<LaunchableApp>) -> Unit = {},
+): List<LaunchableApp> {
     val queryGeneration = launchableAppIconColorCache.beginQuery()
     val packageManager = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -359,26 +369,23 @@ internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> 
         @Suppress("DEPRECATION")
         packageManager.queryIntentActivities(intent, flags)
     }
+    val changedPackages = launchableAppIconColorCache.pendingChanges()
+    val previous = BalancedCatalog.read(context)
+    val next = mutableMapOf<LaunchableAppIconCacheKey, StaticTile>()
     val packageVersions = mutableMapOf<String, LaunchableAppPackageVersion?>()
     val activeCacheKeys = mutableSetOf<LaunchableAppIconCacheKey>()
 
-    val apps = buildList {
-        activities.forEach { resolveInfo ->
+    // Work from the same live query for both passes. Missing or work-profile favorites
+    // require the complete catalog before reconciliation can safely run.
+    val (priority, remaining) = if (homeIds.isEmpty()) emptyList<android.content.pm.ResolveInfo>() to activities
+    else activities.partition { item ->
+        item.activityInfo?.let { launcherAppId(it.packageName, it.name) in homeIds } == true
+    }
+    suspend fun resolveGroup(group: List<android.content.pm.ResolveInfo>): List<LaunchableApp> = buildList {
+        group.forEach { resolveInfo ->
             currentCoroutineContext().ensureActive()
             val activityInfo: ActivityInfo = resolveInfo.activityInfo ?: return@forEach
-            val icon = resolveInfo.loadIcon(packageManager)
-            // Only aliases may need a second lookup for calendar metadata on their target.
-            val metadataActivityInfo = if (activityInfo.targetActivity.isNullOrBlank()) {
-                activityInfo
-            } else {
-                activityInfoWithMetadata(packageManager, activityInfo)
-            }
-            val dynamicIcon = resolveDynamicAppIconSpec(
-                context = context,
-                activityInfo = activityInfo,
-                metadataActivityInfo = metadataActivityInfo,
-            )
-            currentCoroutineContext().ensureActive()
+
             val packageVersion = if (packageVersions.containsKey(activityInfo.packageName)) {
                 packageVersions[activityInfo.packageName]
             } else {
@@ -401,6 +408,35 @@ internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> 
                     packageLastUpdateTime = it.lastUpdateTime,
                 )
             }
+            if (cacheKey != null) {
+                val tile = previous[cacheKey]?.takeUnless { activityInfo.packageName in changedPackages }
+                if (tile != null) {
+                    next[cacheKey] = tile
+                    activeCacheKeys += cacheKey
+                    add(LaunchableApp(
+                        packageName = activityInfo.packageName,
+                        className = activityInfo.name,
+                        label = tile.label,
+                        icon = DeferredTileIcon { resolveInfo.loadIcon(packageManager) },
+                        tileColorArgb = tile.color,
+                        tileContentColorArgb = tile.foreground,
+                    ))
+                    return@forEach
+                }
+            }
+            val icon = resolveInfo.loadIcon(packageManager)
+            // Only aliases may need a second lookup for calendar metadata on their target.
+            val metadataActivityInfo = if (activityInfo.targetActivity.isNullOrBlank()) {
+                activityInfo
+            } else {
+                activityInfoWithMetadata(packageManager, activityInfo)
+            }
+            val dynamicIcon = resolveDynamicAppIconSpec(
+                context = context,
+                activityInfo = activityInfo,
+                metadataActivityInfo = metadataActivityInfo,
+            )
+            currentCoroutineContext().ensureActive()
             val cachedColors: LaunchableAppIconCacheLookup<CachedLaunchableAppIconColors> =
                 cacheKey?.let { key ->
                     activeCacheKeys += key
@@ -438,6 +474,9 @@ internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> 
             val colors = cachedColors.value
                 ?: throw CancellationException("Launcher app icon color was unavailable")
             val label = resolveInfo.loadLabel(packageManager).toString()
+            if (cacheKey != null && dynamicIcon == null) {
+                next[cacheKey] = StaticTile(label, colors.tileColorArgb, colors.tileContentColorArgb)
+            }
             currentCoroutineContext().ensureActive()
             add(
                 LaunchableApp(
@@ -452,6 +491,14 @@ internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> 
             )
         }
     }
+    val home = resolveGroup(priority).distinctBy(::favoriteId)
+    if (home.isNotEmpty() && home.size == homeIds.size &&
+        launchableAppIconColorCache.isCurrent(queryGeneration)
+    ) {
+        currentCoroutineContext().ensureActive()
+        onHomeReady(home)
+    }
+    val apps = home + resolveGroup(remaining)
     val profileApps = queryAssociatedProfileApps(context)
     val sortedApps = (apps + profileApps).distinctBy(::favoriteId)
         .sortedWith(
@@ -462,6 +509,7 @@ internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> 
     if (!launchableAppIconColorCache.retainKeys(activeCacheKeys, queryGeneration)) {
         throw CancellationException("Launcher app icon query was superseded")
     }
+    if (next != previous) BalancedCatalog.save(context, next)
     return sortedApps
 }
 
