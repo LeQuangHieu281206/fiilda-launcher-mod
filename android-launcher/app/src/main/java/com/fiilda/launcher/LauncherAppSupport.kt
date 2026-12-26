@@ -349,14 +349,15 @@ internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> 
     val queryGeneration = launchableAppIconColorCache.beginQuery()
     val packageManager = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val flags = PackageManager.MATCH_ALL or PackageManager.GET_META_DATA
     val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         packageManager.queryIntentActivities(
             intent,
-            PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+            PackageManager.ResolveInfoFlags.of(flags.toLong()),
         )
     } else {
         @Suppress("DEPRECATION")
-        packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        packageManager.queryIntentActivities(intent, flags)
     }
     val packageVersions = mutableMapOf<String, LaunchableAppPackageVersion?>()
     val activeCacheKeys = mutableSetOf<LaunchableAppIconCacheKey>()
@@ -366,10 +367,12 @@ internal suspend fun queryLaunchableApps(context: Context): List<LaunchableApp> 
             currentCoroutineContext().ensureActive()
             val activityInfo: ActivityInfo = resolveInfo.activityInfo ?: return@forEach
             val icon = resolveInfo.loadIcon(packageManager)
-            // queryIntentActivities() does not request component metadata. Fetch it separately so
-            // Compatible calendar activities can expose their date icon array while the
-            // ordinary ResolveInfo icon remains the color-cache fallback.
-            val metadataActivityInfo = activityInfoWithMetadata(packageManager, activityInfo)
+            // Only aliases may need a second lookup for calendar metadata on their target.
+            val metadataActivityInfo = if (activityInfo.targetActivity.isNullOrBlank()) {
+                activityInfo
+            } else {
+                activityInfoWithMetadata(packageManager, activityInfo)
+            }
             val dynamicIcon = resolveDynamicAppIconSpec(
                 context = context,
                 activityInfo = activityInfo,
