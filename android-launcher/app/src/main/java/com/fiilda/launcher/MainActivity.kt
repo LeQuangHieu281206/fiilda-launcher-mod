@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -112,9 +113,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (isSystemHomeIntent(intent)) {
-            homeIntentRequest = 1
-        }
         val restoredPendingId = savedInstanceState
             ?.getInt(PendingWidgetIdKey, -1)
             ?.takeIf { it > 0 }
@@ -233,7 +231,10 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (isSystemHomeIntent(intent)) {
+        // A HOME intent also arrives when the user returns from another app. Only a press while
+        // the launcher is already resumed means "go to my home screen"; otherwise keep the page
+        // (drawer or home) the user left visible.
+        if (isSystemHomeIntent(intent) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             homeIntentRequest++
         }
     }

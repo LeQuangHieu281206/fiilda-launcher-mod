@@ -240,18 +240,30 @@ internal fun HomeSurface(
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            HomeBoard(
-                posture = boardPosture,
-                isVisible = isVisible && isPageActive,
-                now = now,
-                items = buildHomeItems(
+            val webLinks = LocalWebLinkTiles.current
+            // A minute tick or an unrelated surface update should not rebuild every tile model.
+            val items = remember(
+                homePages[homePageIndex],
+                installedApps,
+                externalWidgets,
+                pinnedShortcuts,
+                homeFolders,
+                webLinks,
+            ) {
+                buildHomeItems(
                     order = homePages[homePageIndex],
                     apps = installedApps,
                     externalWidgets = externalWidgets,
                     pinnedShortcuts = pinnedShortcuts,
                     folders = homeFolders,
-                    webLinks = LocalWebLinkTiles.current,
-                ),
+                    webLinks = webLinks,
+                )
+            }
+            HomeBoard(
+                posture = boardPosture,
+                isVisible = isVisible && isPageActive,
+                now = now,
+                items = items,
                 installedApps = installedApps,
                 selectedPackage = selectedPackage,
                 appTileSizes = renderedSizeMaps.appTileSizes,
@@ -405,6 +417,7 @@ internal fun HomeSurface(
                     val scrollState = rememberScrollState()
                     val homeFloat = rememberHomeFloatState { scrollState.isScrollInProgress }
                     val reduceMotion = rememberReduceMotion()
+                    val suppressMotionBlur = rememberSuppressMotionBlur()
                     val maxPageBlurPx = with(LocalDensity.current) { MaxSurfaceMotionBlur.toPx() }
                     val isPageActive by remember(homePageIndex, pagerState) {
                         derivedStateOf { pagerState.currentPage == homePageIndex }
@@ -424,7 +437,7 @@ internal fun HomeSurface(
                             .then(
                                 // Blurring a whole page re-renders every glass tile into an extra
                                 // offscreen layer each frame; glass is already soft, so skip it.
-                                if (reduceMotion || glassEnabled) {
+                                if (reduceMotion || suppressMotionBlur || glassEnabled) {
                                     Modifier
                                 } else {
                                     Modifier.motionBlur {
@@ -2098,6 +2111,13 @@ private fun HomeDragItem(
     val currentOnCancel by rememberUpdatedState(onCancel)
     val itemCoordinates = remember { LatestHomeLayoutCoordinates() }
     val pointerCoordinates = remember { LatestHomeLayoutCoordinates() }
+    // Record the item before launching so the platform can scale the app window up from it.
+    val launch: () -> Unit = {
+        if (currentOnClick != null) {
+            itemCoordinates.value?.launchBoundsInRoot()?.let { AppLaunchOrigin.record(view, it) }
+        }
+        currentOnClick?.invoke()
+    }
     childLongPressBoundsSync?.let { holder ->
         SideEffect {
             holder.callback = {
@@ -2145,10 +2165,8 @@ private fun HomeDragItem(
                 if (onClick != null) {
                     role = Role.Button
                     onClick(label = accessibilityClickLabel) {
-                        currentOnClick?.let {
-                            it()
-                            true
-                        } ?: false
+                        launch()
+                        true
                     }
                 }
             }
@@ -2440,7 +2458,7 @@ private fun HomeDragItem(
                         }
 
                         if (outcome == HomePressOutcome.TAP) {
-                            currentOnClick?.invoke()
+                            launch()
                         }
                     }
                 } finally {

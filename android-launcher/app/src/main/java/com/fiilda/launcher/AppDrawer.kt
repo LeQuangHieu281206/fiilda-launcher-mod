@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -42,6 +43,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -59,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -66,6 +70,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +81,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.draw.clipToBounds
@@ -273,13 +279,19 @@ internal fun AppTile(
         tileContentColor
     }
     val tileView = LocalView.current
+    var tileCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    // Record the tile before launching so the platform can scale the app window up from it.
+    val launch: () -> Unit = {
+        tileCoordinates?.launchBoundsInRoot()?.let { AppLaunchOrigin.record(tileView, it) }
+        onClick()
+    }
     val interaction = when {
         !interactive -> Modifier
-        onLongClick == null -> Modifier.clickable(onClick = onClick)
+        onLongClick == null -> Modifier.clickable(onClick = launch)
         else -> Modifier.combinedClickable(
             onClick = {
                 if (drawerGestureSignal?.isContaminated() != true) {
-                    onClick()
+                    launch()
                 }
             },
             hapticFeedbackEnabled = drawerGestureSignal == null,
@@ -323,7 +335,7 @@ internal fun AppTile(
             contentDescription = label
             role = Role.Button
             onClick(label = tr("アプリを開く", "Open app")) {
-                onClick()
+                launch()
                 true
             }
             onLongClick?.let { callback ->
@@ -339,6 +351,7 @@ internal fun AppTile(
         modifier = Modifier
             .fillMaxWidth()
             .then(tileShape)
+            .onGloballyPositioned { tileCoordinates = it }
             .clipToBounds()
             .then(
                 if (glassEnabled) {
@@ -409,7 +422,7 @@ internal fun AppTile(
                 appContentColor = tileContentColor,
                 notificationSurface = shortcutCellSurface,
                 notificationContentColor = shortcutContentColor,
-                onAppClick = onClick,
+                onAppClick = launch,
                 onNotificationClick = onNotificationClick,
             )
         } else if (size.isWideRow && hasShortcutPresentation) {
@@ -422,7 +435,7 @@ internal fun AppTile(
                 dividerColor = shortcutDividerColor,
                 appContentColor = shortcutAppContentColor,
                 shortcutContentColor = shortcutContentColor,
-                onClick = onClick,
+                onClick = launch,
                 onShortcutClick = onShortcutClick,
             )
         } else if (size.isTallPair && hasShortcutPresentation) {
@@ -435,7 +448,7 @@ internal fun AppTile(
                 dividerColor = shortcutDividerColor,
                 appContentColor = shortcutAppContentColor,
                 shortcutContentColor = shortcutContentColor,
-                onClick = onClick,
+                onClick = launch,
                 onShortcutClick = onShortcutClick,
             )
         } else if (size.isSquareBlock && hasShortcutPresentation) {
@@ -448,7 +461,7 @@ internal fun AppTile(
                 dividerColor = shortcutDividerColor,
                 appContentColor = shortcutAppContentColor,
                 shortcutContentColor = shortcutContentColor,
-                onClick = onClick,
+                onClick = launch,
                 onShortcutClick = onShortcutClick,
             )
         } else if (hasShortcutPresentation) {
@@ -461,7 +474,7 @@ internal fun AppTile(
                 dividerColor = shortcutDividerColor,
                 appContentColor = shortcutAppContentColor,
                 shortcutContentColor = shortcutContentColor,
-                onClick = onClick,
+                onClick = launch,
                 onShortcutClick = onShortcutClick,
             )
         } else {
@@ -1073,7 +1086,9 @@ internal fun AppDrawer(
     selectedPackage: String?,
     resetRequest: Int,
     searchFieldVisible: Boolean,
+    searchOverlay: Boolean = false,
     searchFocusRequest: Int,
+    onDismissSearch: (() -> Unit)? = null,
     onQueryChange: (String) -> Unit,
     onLongPressApp: (LaunchableApp) -> Unit,
     onOpenApp: (LaunchableApp) -> Unit,
@@ -1117,29 +1132,54 @@ internal fun AppDrawer(
     )
     LaunchedEffect(query) {
         resetSearchPresentation()
-        drawerGridState.scrollToItem(0)
+        if (!searchOverlay || query.isNotBlank()) drawerGridState.scrollToItem(0)
     }
     LaunchedEffect(resetRequest) {
         if (resetRequest != 0) {
             resetSearchPresentation()
-            drawerGridState.scrollToItem(0)
+            if (!searchOverlay || query.isNotBlank()) drawerGridState.scrollToItem(0)
         }
     }
-    val drawerGestureObserver = Modifier.pointerInput(drawerGestureSignal) {
+    val currentDismissSearch = rememberUpdatedState(onDismissSearch)
+    val currentQuery = rememberUpdatedState(query)
+    val drawerGestureObserver = Modifier.pointerInput(drawerGestureSignal, searchFieldVisible) {
         awaitEachGesture {
             drawerGestureSignal.resetForNextGesture()
             val down = awaitFirstDown(
                 requireUnconsumed = false,
                 pass = PointerEventPass.Initial,
             )
+            // With no query the grid is still the normal app list, so a tap there belongs to
+            // search dismissal. Suppress the tile click instead of launching the app. In the wide
+            // posture the field is always visible but not dismissible, so it must stay inactive.
+            if (searchFieldVisible &&
+                currentQuery.value.isBlank() &&
+                currentDismissSearch.value != null
+            ) {
+                drawerGestureSignal.markContaminated()
+            }
             var contaminated = false
+            var moved = false
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 if (!contaminated && event.changes.any { it.id != down.id }) {
                     drawerGestureSignal.markContaminated()
                     contaminated = true
                 }
-                if (event.changes.none { it.pressed }) break
+                val change = event.changes.firstOrNull { it.id == down.id }
+                if (change != null &&
+                    (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                ) {
+                    moved = true
+                }
+                if (event.changes.none { it.pressed }) {
+                    // A stationary tap outside the search field exits search. With no query the
+                    // tap is swallowed above; a typed result still opens normally.
+                    if (searchFieldVisible && !moved && !contaminated) {
+                        currentDismissSearch.value?.invoke()
+                    }
+                    break
+                }
             }
         }
     }
@@ -1214,17 +1254,47 @@ internal fun AppDrawer(
         val drawerImeBottomPadding = WindowInsets.ime
             .asPaddingValues()
             .calculateBottomPadding()
+        // Backing out of the keyboard also leaves search. Wait for the IME to have actually
+        // appeared, so hardware keyboards and the first focus frame keep the field open.
+        val imeVisible = drawerImeBottomPadding > 0.dp
+        var searchHadIme by remember { mutableStateOf(false) }
+        LaunchedEffect(searchFieldVisible, imeVisible) {
+            if (!searchFieldVisible) {
+                searchHadIme = false
+                return@LaunchedEffect
+            }
+            if (imeVisible) {
+                searchHadIme = true
+            } else if (searchHadIme) {
+                searchHadIme = false
+                currentDismissSearch.value?.invoke()
+            }
+        }
+        val motionEnabled = LocalLauncherGlassMotionEnabled.current
         val searchBottomPadding = 8.dp + maxOf(
             drawerImeBottomPadding,
             navigationBottomPadding,
             drawerTrailingPadding,
         )
-        // A hidden field leaves only the insets it would have sat above.
-        val searchOccupiedHeight = if (searchFieldVisible) {
-            48.dp + searchBottomPadding
-        } else {
-            searchBottomPadding - 8.dp
-        }
+        // Reserve the field's own 48dp plus its 8dp gap, but animate that part so the grid
+        // glides with the field instead of jumping a row when search opens or closes.
+        val searchFieldOccupiedHeight by animateDpAsState(
+            targetValue = if (searchFieldVisible) 56.dp else 0.dp,
+            animationSpec = if (motionEnabled) {
+                tween(
+                    durationMillis = if (searchFieldVisible) {
+                        LauncherSearchFieldEnterMs
+                    } else {
+                        LauncherSearchFieldExitMs
+                    },
+                    easing = FastOutSlowInEasing,
+                )
+            } else {
+                snap()
+            },
+            label = "search field occupied height",
+        )
+        val searchOccupiedHeight = searchBottomPadding - 8.dp + searchFieldOccupiedHeight
         val gridBottomPadding = 8.dp + searchOccupiedHeight
         val emptyPanelMinHeight = (
             maxHeight -
@@ -1232,6 +1302,13 @@ internal fun AppDrawer(
                 3.dp - 8.dp - searchOccupiedHeight
             ).coerceAtLeast(0.dp)
         Box(Modifier.fillMaxSize()) {
+            if (searchOverlay) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(FiiLDABlack.copy(alpha = 0.72f)),
+                )
+            }
             LazyVerticalGrid(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1243,6 +1320,8 @@ internal fun AppDrawer(
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
+                // Home search starts on a clean, uncluttered page; results appear with the query.
+                if (!searchOverlay || query.isNotBlank()) {
                 item(
                     key = "drawer-header",
                     span = { GridItemSpan(maxLineSpan) },
@@ -1405,9 +1484,19 @@ internal fun AppDrawer(
                         )
                     }
                 }
+                }
+            }
+            if (searchOverlay && query.isBlank() && onDismissSearch != null) {
+                // The grid is empty before the first character; this layer owns outside taps.
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { onDismissSearch?.invoke() }
+                        },
+                )
             }
         }
-        val motionEnabled = LocalLauncherGlassMotionEnabled.current
         AnimatedVisibility(
             visible = searchFieldVisible,
             modifier = Modifier
@@ -1428,8 +1517,32 @@ internal fun AppDrawer(
                         Modifier
                     },
                 ),
-            enter = if (motionEnabled) fadeIn() + slideInVertically { it / 2 } else EnterTransition.None,
-            exit = if (motionEnabled) fadeOut() + slideOutVertically { it / 2 } else ExitTransition.None,
+            enter = if (motionEnabled) {
+                fadeIn(
+                    tween(LauncherSearchFieldEnterMs, easing = FastOutSlowInEasing),
+                ) + slideInVertically(
+                    animationSpec = tween(
+                        LauncherSearchFieldEnterMs,
+                        easing = FastOutSlowInEasing,
+                    ),
+                    initialOffsetY = { it / 4 },
+                )
+            } else {
+                EnterTransition.None
+            },
+            exit = if (motionEnabled) {
+                fadeOut(
+                    tween(LauncherSearchFieldExitMs, easing = FastOutSlowInEasing),
+                ) + slideOutVertically(
+                    animationSpec = tween(
+                        LauncherSearchFieldExitMs,
+                        easing = FastOutSlowInEasing,
+                    ),
+                    targetOffsetY = { it / 4 },
+                )
+            } else {
+                ExitTransition.None
+            },
         ) {
             BasicSearchField(
                 query = query,

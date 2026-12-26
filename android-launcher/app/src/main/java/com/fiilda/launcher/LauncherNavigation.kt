@@ -1,5 +1,7 @@
 package com.fiilda.launcher
 
+import kotlin.math.abs
+
 /** The two content surfaces that can be presented by the launcher. */
 internal enum class LauncherPage {
     HOME,
@@ -115,6 +117,28 @@ internal fun drawerSearchFieldVisible(
     query: String,
 ): Boolean = !navigationVisible || searchOpen || query.isNotEmpty()
 
+/**
+ * Maps a completed horizontal drag to the surface it should reveal in the narrow presentation.
+ *
+ * [dragX] and [dragY] are the total pointer travel in pixels. A drag that is not clearly wider
+ * than it is tall belongs to the pager or a scroller, not to the surface switch.
+ */
+internal fun launcherSwipeDestination(
+    page: LauncherPage,
+    lastHomePage: Boolean,
+    drawerSearchVisible: Boolean,
+    dragX: Float,
+    dragY: Float,
+    minDistancePx: Float,
+): LauncherPage? {
+    if (abs(dragX) < minDistancePx || abs(dragX) <= abs(dragY)) return null
+    return when (page) {
+        LauncherPage.HOME -> if (lastHomePage && dragX < 0f) LauncherPage.DRAWER else null
+        LauncherPage.DRAWER ->
+            if (!drawerSearchVisible && dragX > 0f) LauncherPage.HOME else null
+    }
+}
+
 /** Returns the bottom-bar items for a home presentation in their visual order. */
 internal fun launcherContextDestinations(
     presentation: LauncherHomePresentation,
@@ -169,6 +193,7 @@ internal fun launcherHomeTabAccessibility(
     destination: LauncherDestination,
     selectedHomePage: Int,
     homePageCount: Int = DefaultHomePageCount,
+    searchOpen: Boolean = false,
 ): LauncherHomeTabAccessibility {
     val normalizedPage = selectedHomePage.coerceIn(0, homePageCount.coerceAtLeast(1) - 1)
     val nextPage = if (homePageCount <= 1) {
@@ -178,12 +203,21 @@ internal fun launcherHomeTabAccessibility(
     }
     return when (presentation) {
         LauncherHomePresentation.PAGER -> if (destination == LauncherDestination.HOME) {
-            LauncherHomeTabAccessibility(
-                contentDescription = tr("ホーム${normalizedPage + 1}表示中", "Showing Home ${normalizedPage + 1}"),
-                stateDescription =
-                    tr("ホーム${normalizedPage + 1}表示中。タップでホーム${nextPage + 1}へ切り替え", "Showing Home ${normalizedPage + 1}. Tap to switch to Home ${nextPage + 1}"),
-                actionLabel = tr("ホーム${nextPage + 1}へ切り替え", "Switch to Home ${nextPage + 1}"),
-            )
+            if (searchOpen) {
+                LauncherHomeTabAccessibility(
+                    contentDescription = tr("ホーム。検索を表示中", "Home. Search open"),
+                    stateDescription =
+                        tr("検索を表示中。タップで検索を閉じる", "Search open. Tap to close search"),
+                    actionLabel = tr("検索を閉じる", "Close search"),
+                )
+            } else {
+                LauncherHomeTabAccessibility(
+                    contentDescription = tr("ホーム${normalizedPage + 1}表示中", "Showing Home ${normalizedPage + 1}"),
+                    stateDescription =
+                        tr("ホーム${normalizedPage + 1}表示中。タップでホーム${nextPage + 1}へ切り替え", "Showing Home ${normalizedPage + 1}. Tap to switch to Home ${nextPage + 1}"),
+                    actionLabel = tr("ホーム${nextPage + 1}へ切り替え", "Switch to Home ${nextPage + 1}"),
+                )
+            }
         } else {
             LauncherHomeTabAccessibility(
                 contentDescription = tr("ホーム。アプリ一覧を表示中", "Home. Showing app list"),
@@ -213,7 +247,7 @@ internal fun launcherSurfaceLayerTargetOffset(
     layer: LauncherPage,
     viewportWidthPx: Int,
 ): Int {
-    val distance = viewportWidthPx.coerceAtLeast(0) / 4
+    val distance = launcherSurfaceTravelDistance(viewportWidthPx)
     return when {
         visiblePage == layer -> 0
         visiblePage == LauncherPage.HOME && layer == LauncherPage.DRAWER -> distance

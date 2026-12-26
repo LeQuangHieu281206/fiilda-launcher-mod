@@ -18,14 +18,15 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -55,6 +56,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
@@ -87,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -95,11 +98,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 
 /** State coordinator and top level navigation for the launcher surfaces. */
 
@@ -259,6 +265,24 @@ internal fun FiiLDALauncher(
     var page by rememberSaveable(stateSaver = LauncherPageSaver) {
         mutableStateOf(LauncherPage.HOME)
     }
+    // A single slide value owns both narrow surface offsets: 0 is Home settled, the travel
+    // distance is the app list settled. Hand swipes use the same release spring as the bar;
+    // an interrupted animation restarts from its exact current position.
+    val surfaceSlide = remember { Animatable(0f) }
+    // True while a finger is down on the surface, so the keyed snap effect stays out of the way.
+    var surfaceDragActive by remember { mutableStateOf(false) }
+    var surfaceSnapFrom by remember { mutableFloatStateOf(Float.NaN) }
+    var surfaceSnapRequest by remember { mutableIntStateOf(0) }
+    var surfaceSnapVelocity by remember { mutableFloatStateOf(0f) }
+    var surfaceSlideLayoutReady by remember { mutableStateOf(false) }
+    var surfaceSlideViewportWidth by remember { mutableIntStateOf(0) }
+    var surfaceSlidePosture by remember { mutableStateOf<Posture?>(null) }
+    // Non-null only while the surface is resting on that page. Search waits for this before it
+    // opens, so the field and the IME do not fight the app-list slide.
+    var surfaceSettledPage by remember { mutableStateOf<LauncherPage?>(null) }
+    // Set by the floating bar while a finger is down on it, so the full-screen surface swipe
+    // cannot also start from a pill scrub.
+    val navigationBarTouchActive = remember { mutableStateOf(false) }
     // Bumped each time the wide posture switches to the app list, so its tiles pop in.
     var wideDrawerRevealKey by remember { mutableIntStateOf(0) }
     // Bumped when the wide app list switches to Home; the list stays shown until its tiles leave.
@@ -277,9 +301,16 @@ internal fun FiiLDALauncher(
     var contextMode by remember { mutableStateOf(ContextMode.GLANCE) }
     var query by remember { mutableStateOf("") }
     var drawerResetRequest by remember { mutableIntStateOf(0) }
-    // The bottom bar's search button opens the drawer's search field; it is hidden otherwise.
+    // The bottom bar's search button opens search in place: on Home over Home, on Apps in the
+    // drawer. It is hidden otherwise.
     var drawerSearchOpen by remember { mutableStateOf(false) }
+    var homeSearchOpen by remember { mutableStateOf(false) }
+    val homeSearchVisible = homeSearchOpen &&
+        page == LauncherPage.HOME &&
+        launcherHomePresentationFor(currentPosture) == LauncherHomePresentation.PAGER
     var drawerSearchFocusRequest by remember { mutableIntStateOf(0) }
+    // A search button press while Home is still sliding to Apps. It opens once the slide rests.
+    var pendingSearchOpen by remember { mutableStateOf(false) }
     var selectedPackage by remember { mutableStateOf<String?>(null) }
     var actionApp by remember { mutableStateOf<LaunchableApp?>(null) }
     var actionAppHomePage by remember { mutableStateOf<Int?>(null) }
@@ -310,7 +341,7 @@ internal fun FiiLDALauncher(
     var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
     val drawerSearchController = rememberDrawerSearchController(
         query = query,
-        active = page == LauncherPage.DRAWER && !showSettingsScreen,
+        active = (page == LauncherPage.DRAWER || homeSearchVisible) && !showSettingsScreen,
         refreshToken = lifecycleRefreshToken,
     )
     var showWidgetSelector by remember { mutableStateOf(false) }
@@ -355,6 +386,7 @@ internal fun FiiLDALauncher(
         ) {
             query = ""
             drawerSearchOpen = false
+            homeSearchOpen = false
             drawerResetRequest++
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
@@ -393,8 +425,8 @@ internal fun FiiLDALauncher(
         }
         page = destination.page
         if (withHaptic) {
-            // This is a commit cue for a tab tap only. Swipes and recompositions never call this
-            // path, so they cannot duplicate the feedback while the pager settles.
+            // One commit cue per tab tap or committed swipe, never repeated while the pager
+            // settles.
             launcherView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
     }
@@ -402,25 +434,63 @@ internal fun FiiLDALauncher(
     fun closeDrawerSearch() {
         query = ""
         drawerSearchOpen = false
+        homeSearchOpen = false
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
     }
 
     fun toggleDrawerSearch(presentation: LauncherHomePresentation) {
         launcherView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        if (page == LauncherPage.HOME) {
+            if (homeSearchVisible) {
+                pendingSearchOpen = false
+                closeDrawerSearch()
+                return
+            }
+            // Search is an overlay on the page you are already on, so Home stays Home.
+            pendingSearchOpen = false
+            drawerSearchOpen = false
+            homeSearchOpen = true
+            drawerSearchFocusRequest++
+            return
+        }
         if (page == LauncherPage.DRAWER &&
             drawerSearchFieldVisible(navigationVisible = true, searchOpen = drawerSearchOpen, query = query)
         ) {
+            pendingSearchOpen = false
             closeDrawerSearch()
             return
         }
         if (page != LauncherPage.DRAWER) {
+            // Let the app-list slide finish first. Opening the field and the IME while the
+            // whole drawer is still moving is what made the button feel rough.
+            surfaceSettledPage = null
+            pendingSearchOpen = true
             navigateToDestination(
                 destination = LauncherDestination.DRAWER,
                 withHaptic = false,
                 presentation = presentation,
             )
+            return
         }
+        // Also wait when Apps is still sliding in from a tab tap or a second search press.
+        if (surfaceSettledPage != LauncherPage.DRAWER) {
+            pendingSearchOpen = true
+            return
+        }
+        pendingSearchOpen = false
+        drawerSearchOpen = true
+        drawerSearchFocusRequest++
+    }
+
+    LaunchedEffect(page, pendingSearchOpen, surfaceSettledPage) {
+        if (!pendingSearchOpen) return@LaunchedEffect
+        if (page != LauncherPage.DRAWER) {
+            pendingSearchOpen = false
+            return@LaunchedEffect
+        }
+        if (surfaceSettledPage != LauncherPage.DRAWER) return@LaunchedEffect
+        pendingSearchOpen = false
         drawerSearchOpen = true
         drawerSearchFocusRequest++
     }
@@ -510,10 +580,17 @@ internal fun FiiLDALauncher(
         onDispose { onWidgetResultListener(null) }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    // Sleep until the next minute and stop entirely while the launcher is not resumed, so a
+    // backgrounded home screen no longer wakes up and recomposes every 30 seconds.
     val now by produceState(initialValue = LocalDateTime.now()) {
-        while (true) {
-            value = LocalDateTime.now()
-            delay(30_000)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val current = LocalDateTime.now()
+                value = current
+                val millisIntoMinute = current.second * 1_000L + current.nano / 1_000_000L
+                delay((60_000L - millisIntoMinute).coerceAtLeast(1L))
+            }
         }
     }
     // NotificationListenerService publishes only its current in-memory active set. The same
@@ -982,19 +1059,27 @@ internal fun FiiLDALauncher(
     }
 
     LaunchedEffect(page, showSettingsScreen) {
-        if (page != LauncherPage.DRAWER || showSettingsScreen) {
+        val searchOpenOnPage = when (page) {
+            LauncherPage.HOME -> homeSearchOpen
+            LauncherPage.DRAWER -> drawerSearchOpen
+        }
+        if (page != LauncherPage.HOME) homeSearchOpen = false
+        if (page != LauncherPage.DRAWER) drawerSearchOpen = false
+        if (showSettingsScreen || !searchOpenOnPage) {
             query = ""
             drawerSearchOpen = false
+            homeSearchOpen = false
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
         }
     }
-    // Apps, search results, and external searches opened from the drawer all leave the launcher.
+    // Apps, search results, and external searches opened from the launcher all leave the launcher.
     // Clear once it is hidden, so a return starts empty without the results collapsing during the
     // launch animation. A failed launch keeps the launcher visible and the query for a retry.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         query = ""
         drawerSearchOpen = false
+        homeSearchOpen = false
         focusManager.clearFocus(force = true)
     }
     LaunchedEffect(page) {
@@ -1862,6 +1947,11 @@ internal fun FiiLDALauncher(
             currentPosture,
         )
         if (currentPresentation != LauncherHomePresentation.START_CANVAS &&
+            page == LauncherPage.HOME &&
+            homeSearchVisible
+        ) {
+            closeDrawerSearch()
+        } else if (currentPresentation != LauncherHomePresentation.START_CANVAS &&
             page == LauncherPage.DRAWER &&
             drawerSearchFieldVisible(navigationVisible = true, searchOpen = drawerSearchOpen, query = query)
         ) {
@@ -2023,10 +2113,213 @@ internal fun FiiLDALauncher(
                             // Content extends below the floating bar in every theme, with padding
                             // inside each scroll container, so it shows beside the capsule.
                             .clipToBoundsWithSideMargin()
-                            .launcherGlassBaseBackground(FiiLDABlack),
+                            .launcherGlassBaseBackground(FiiLDABlack)
+                            // Once a surface swipe is recognized, this handler owns the
+                            // horizontal pointer stream so the pager cannot scroll underneath
+                            // it. Vertical and disallowed gestures are still left unconsumed.
+                            .pointerInput(
+                                homePresentation,
+                                page,
+                                selectedHomePage,
+                                homePages.count,
+                                drawerSearchOpen,
+                                homeSearchVisible,
+                                query,
+                            ) {
+                                if (homePresentation != LauncherHomePresentation.PAGER) {
+                                    return@pointerInput
+                                }
+                                val touchSlop = viewConfiguration.touchSlop
+                                val flingVelocityPxPerSecond =
+                                    LauncherSurfaceFlingVelocityDpPerSecond.dp.toPx()
+                                val travelDistancePx =
+                                    launcherSurfaceTravelDistance(size.width).toFloat()
+                                if (travelDistancePx <= 0f) return@pointerInput
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(
+                                        requireUnconsumed = false,
+                                        pass = PointerEventPass.Initial,
+                                    )
+                                    if (showSettingsScreen) return@awaitEachGesture
+                                    val startedOnPage = page
+                                    val canOpenDrawer = startedOnPage == LauncherPage.HOME &&
+                                        !homeSearchVisible &&
+                                        selectedHomePage == homePages.count - 1
+                                    val canOpenHome = startedOnPage == LauncherPage.DRAWER &&
+                                        !drawerSearchFieldVisible(
+                                            navigationVisible = true,
+                                            searchOpen = drawerSearchOpen,
+                                            query = query,
+                                        )
+                                    // Freeze the current fraction as soon as the finger lands;
+                                    // the release spring will restart from here.
+                                    val anchorSlide = surfaceSlide.value
+                                    surfaceDragActive = true
+                                    surfaceSnapVelocity = 0f
+                                    // Restarting the keyed effect cancels any snap immediately;
+                                    // it returns while the drag owns the surface.
+                                    surfaceSnapRequest++
+                                    val velocityTracker = VelocityTracker()
+                                    var dragging = false
+                                    var committed = false
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            val change = event.changes
+                                                .firstOrNull { it.id == down.id } ?: break
+                                            val dragX = change.position.x - down.position.x
+                                            val dragY = change.position.y - down.position.y
+                                            if (!dragging && change.pressed &&
+                                                !navigationBarTouchActive.value &&
+                                                homeDragCoordinator.owner == null &&
+                                                abs(dragX) > touchSlop &&
+                                                abs(dragX) > abs(dragY)
+                                            ) {
+                                                val towardDrawer = dragX < 0f && canOpenDrawer
+                                                val towardHome = dragX > 0f && canOpenHome
+                                                if (towardDrawer || towardHome) {
+                                                    dragging = true
+                                                }
+                                            }
+                                            if (dragging) {
+                                                velocityTracker.addPosition(
+                                                    change.uptimeMillis,
+                                                    change.position,
+                                                )
+                                                change.consume()
+                                                if (!committed && change.pressed) {
+                                                    val releaseSlide = launcherSurfaceSlideForDrag(
+                                                        startSlidePx = anchorSlide,
+                                                        dragXPx = dragX,
+                                                        travelDistancePx = travelDistancePx,
+                                                    )
+                                                    val targetPage = launcherSurfacePageForRelease(
+                                                        startPage = startedOnPage,
+                                                        slidePx = releaseSlide,
+                                                        travelDistancePx = travelDistancePx,
+                                                        velocityXPxPerSecond = 0f,
+                                                        flingVelocityPxPerSecond = flingVelocityPxPerSecond,
+                                                    )
+                                                    if (targetPage != startedOnPage) {
+                                                        // Start the bar's spring as soon as the
+                                                        // finger passes the commit threshold, so the
+                                                        // swipe answers while the finger is down.
+                                                        committed = true
+                                                        surfaceSnapVelocity = 0f
+                                                        surfaceSnapFrom = surfaceSlide.value
+                                                        surfaceDragActive = false
+                                                        surfaceSnapRequest++
+                                                        navigateToDestination(
+                                                            destination =
+                                                                if (targetPage == LauncherPage.DRAWER) {
+                                                                    LauncherDestination.DRAWER
+                                                                } else {
+                                                                    LauncherDestination.HOME
+                                                                },
+                                                            withHaptic = true,
+                                                            presentation = LauncherHomePresentation.PAGER,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (!change.pressed) {
+                                                // After an early commit the spring is already
+                                                // running; restarting it here would hitch.
+                                                if (!committed) {
+                                                    if (dragging) {
+                                                        val velocityX = velocityTracker
+                                                            .calculateVelocity().x
+                                                        val releaseSlide = launcherSurfaceSlideForDrag(
+                                                            startSlidePx = anchorSlide,
+                                                            dragXPx = dragX,
+                                                            travelDistancePx = travelDistancePx,
+                                                        )
+                                                        val targetPage = launcherSurfacePageForRelease(
+                                                            startPage = startedOnPage,
+                                                            slidePx = releaseSlide,
+                                                            travelDistancePx = travelDistancePx,
+                                                            velocityXPxPerSecond = velocityX,
+                                                            flingVelocityPxPerSecond = flingVelocityPxPerSecond,
+                                                        )
+                                                        if (targetPage != startedOnPage) {
+                                                            // A short fling commits on release
+                                                            // and uses the same spring as the bar.
+                                                            surfaceSnapVelocity =
+                                                                -velocityX *
+                                                                    LauncherSurfaceReleaseVelocityScale
+                                                            navigateToDestination(
+                                                                destination =
+                                                                    if (targetPage ==
+                                                                        LauncherPage.DRAWER
+                                                                    ) {
+                                                                        LauncherDestination.DRAWER
+                                                                    } else {
+                                                                        LauncherDestination.HOME
+                                                                    },
+                                                                withHaptic = true,
+                                                                presentation =
+                                                                    LauncherHomePresentation.PAGER,
+                                                            )
+                                                        }
+                                                    }
+                                                    // Also settles a snap that was interrupted
+                                                    // by a touch which did not become a drag.
+                                                    surfaceSnapFrom = surfaceSlide.value
+                                                    surfaceDragActive = false
+                                                    surfaceSnapRequest++
+                                                }
+                                                break
+                                            }
+                                        }
+                                    } finally {
+                                        // A cancelled pointer stream must not leave the
+                                        // surface frozen mid-drag.
+                                        if (surfaceDragActive) {
+                                            surfaceSnapFrom = surfaceSlide.value
+                                            surfaceDragActive = false
+                                            surfaceSnapRequest++
+                                        }
+                                    }
+                                }
+                            },
                     ) {
                     val viewportWidthPx = with(LocalDensity.current) {
                         maxWidth.toPx().roundToInt()
+                    }
+                    val surfaceTravelPx = launcherSurfaceTravelDistance(viewportWidthPx).toFloat()
+                    LaunchedEffect(page, posture, viewportWidthPx, surfaceSnapRequest) {
+                        val target = if (page == LauncherPage.DRAWER) surfaceTravelPx else 0f
+                        val layoutChanged = !surfaceSlideLayoutReady ||
+                            surfaceSlideViewportWidth != viewportWidthPx ||
+                            surfaceSlidePosture != posture
+                        if (!layoutChanged && surfaceDragActive) {
+                            surfaceSettledPage = null
+                            return@LaunchedEffect
+                        }
+                        surfaceSettledPage = null
+                        if (layoutChanged) {
+                            surfaceSlideLayoutReady = true
+                            surfaceSlideViewportWidth = viewportWidthPx
+                            surfaceSlidePosture = posture
+                            surfaceSnapVelocity = 0f
+                            surfaceSnapFrom = Float.NaN
+                            surfaceDragActive = false
+                            surfaceSlide.snapTo(target)
+                        } else {
+                            val fromRelease = surfaceSnapFrom
+                            if (!fromRelease.isNaN()) {
+                                surfaceSnapFrom = Float.NaN
+                                surfaceSlide.snapTo(fromRelease)
+                            }
+                            val initialVelocity = surfaceSnapVelocity
+                            surfaceSnapVelocity = 0f
+                            surfaceSlide.animateTo(
+                                targetValue = target,
+                                animationSpec = LauncherSurfaceSnapAnimationSpec,
+                                initialVelocity = initialVelocity,
+                            )
+                        }
+                        surfaceSettledPage = page
                     }
                     val homeVisualTarget = launcherSurfaceLayerVisualTarget(
                         visiblePage = page,
@@ -2036,7 +2329,7 @@ internal fun FiiLDALauncher(
                         transparentBackground = glassEnabled,
                     )
                     val drawerVisualTarget = launcherSurfaceLayerVisualTarget(
-                        visiblePage = page,
+                        visiblePage = if (homeSearchVisible) LauncherPage.DRAWER else page,
                         layer = LauncherPage.DRAWER,
                         posture = posture,
                         viewportWidthPx = viewportWidthPx,
@@ -2046,10 +2339,7 @@ internal fun FiiLDALauncher(
                     // Home and Drawer stay composed, while a hidden layer immediately adopts
                     // transparent-theme opacity instead of leaking its previous opaque state.
                     val animatedSurfaceStates = key(posture, glassEnabled) {
-                        val surfaceTransitionSpec = spring<Float>(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMediumLow,
-                        )
+                        val surfaceTransitionSpec = LauncherSurfaceSnapAnimationSpec
                         val animatedHomeAlpha = animateFloatAsState(
                             targetValue = homeVisualTarget.alpha,
                             animationSpec = surfaceTransitionSpec,
@@ -2090,46 +2380,42 @@ internal fun FiiLDALauncher(
                         )
                     }
                     // A posture change is a layout boundary. Snap wide content to the centered
-                    // origin and snap narrow visuals back to their legacy settled form so an
-                    // interrupted wide reveal cannot leak into the other posture.
-                    val narrowFadeOnly = glassEnabled || posture == Posture.INNER_LANDSCAPE
+                    // origin and snap narrow visuals back to their settled form so an interrupted
+                    // wide reveal cannot leak into the other posture.
                     val wide = posture == Posture.INNER_LANDSCAPE
-                    val homeAlpha: () -> Float = { if (narrowFadeOnly) animatedSurfaceStates.homeAlpha.value else 1f }
+                    val currentSlide: () -> Float = { surfaceSlide.value }
+                    val slideFraction: () -> Float = {
+                        if (surfaceTravelPx <= 0f) 0f else
+                            (currentSlide() / surfaceTravelPx).coerceIn(0f, 1f)
+                    }
+                    val homeAlpha: () -> Float = {
+                        when {
+                            wide -> animatedSurfaceStates.homeAlpha.value
+                            glassEnabled -> 1f - slideFraction()
+                            else -> 1f
+                        }
+                    }
                     val homeScale: () -> Float = { if (wide) animatedSurfaceStates.homeScale.value else 1f }
                     val homeBlurRadiusDp: () -> Float = { if (wide) animatedSurfaceStates.homeBlurRadiusDp.value else 0f }
-                    val drawerAlpha: () -> Float = { if (narrowFadeOnly) animatedSurfaceStates.drawerAlpha.value else 1f }
+                    val drawerAlpha: () -> Float = {
+                        when {
+                            homeSearchVisible -> 1f
+                            wide -> animatedSurfaceStates.drawerAlpha.value
+                            glassEnabled -> slideFraction()
+                            else -> 1f
+                        }
+                    }
                     val drawerScale: () -> Float = { if (wide) animatedSurfaceStates.drawerScale.value else 1f }
                     val drawerBlurRadiusDp: () -> Float = { if (wide) animatedSurfaceStates.drawerBlurRadiusDp.value else 0f }
-                    val animatedHomeOffset = animateIntOffsetAsState(
-                        targetValue = IntOffset(
-                            x = homeVisualTarget.offsetPx,
-                            y = 0,
-                        ),
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
-                        label = "home surface transition",
-                    )
-                    val animatedDrawerOffset = animateIntOffsetAsState(
-                        targetValue = IntOffset(
-                            x = drawerVisualTarget.offsetPx,
-                            y = 0,
-                        ),
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
-                        label = "drawer surface transition",
-                    )
                     val reduceMotion = rememberReduceMotion()
+                    val suppressMotionBlur = rememberSuppressMotionBlur()
                     val maxSurfaceBlurPx = with(LocalDensity.current) { MaxSurfaceMotionBlur.toPx() }
                     // The narrow Home/Drawer switch is a sideways slide; blur each surface by how
                     // far it is from its settled place. The wide posture keeps its own reveal blur.
                     val slideBlur: (() -> Int) -> Modifier = { offsetX ->
                         // As on Home pages, glass skips the surface blur: it would re-render
                         // every glass tile into an extra offscreen layer each frame.
-                        if (reduceMotion || glassEnabled || posture == Posture.INNER_LANDSCAPE || viewportWidthPx <= 0) {
+                        if (reduceMotion || suppressMotionBlur || glassEnabled || posture == Posture.INNER_LANDSCAPE || viewportWidthPx <= 0) {
                             Modifier
                         } else {
                             Modifier.motionBlur {
@@ -2137,8 +2423,14 @@ internal fun FiiLDALauncher(
                             }
                         }
                     }
-                    val homeOffset: () -> IntOffset = { if (wide) IntOffset.Zero else animatedHomeOffset.value }
-                    val drawerOffset: () -> IntOffset = { if (wide) IntOffset.Zero else animatedDrawerOffset.value }
+                    val homeOffset: () -> IntOffset = {
+                        if (wide) IntOffset.Zero
+                        else IntOffset(-currentSlide().roundToInt(), 0)
+                    }
+                    val drawerOffset: () -> IntOffset = {
+                        if (wide || homeSearchVisible) IntOffset.Zero
+                        else IntOffset((surfaceTravelPx - currentSlide()).roundToInt(), 0)
+                    }
                     // While its tiles leave, the wide app list stays fully shown above Home, without
                     // its backing so Home fades in behind it. Its glass scene copy still fades.
                     val wideDrawerHeld = wide && wideDrawerExiting && page == LauncherPage.HOME
@@ -2153,20 +2445,26 @@ internal fun FiiLDALauncher(
                     // The scene reads each layer's alpha while drawing and skips a transparent
                     // one, so a fade never recomposes the tiles. Membership changes only when the
                     // narrow slide moves a layer fully off screen.
-                    val homeSceneVisible by remember(animatedSurfaceStates, viewportWidthPx, wide) {
-                        derivedStateOf { kotlin.math.abs(homeOffset().x) < viewportWidthPx }
+                    val homeSceneVisible by remember(animatedSurfaceStates, surfaceSlide, viewportWidthPx, wide) {
+                        derivedStateOf { abs(homeOffset().x) < viewportWidthPx }
                     }
-                    val drawerSceneVisible by remember(animatedSurfaceStates, viewportWidthPx, wide) {
-                        derivedStateOf { kotlin.math.abs(drawerOffset().x) < viewportWidthPx }
+                    val drawerSceneVisible by remember(
+                        animatedSurfaceStates,
+                        surfaceSlide,
+                        viewportWidthPx,
+                        wide,
+                        homeSearchVisible,
+                    ) {
+                        derivedStateOf { abs(drawerOffset().x) < viewportWidthPx }
                     }
                     val homeSceneAlpha = remember(animatedSurfaceStates) { homeAlpha }
-                    val drawerSceneAlpha = remember(animatedSurfaceStates) { drawerAlpha }
+                    val drawerSceneAlpha = remember(animatedSurfaceStates, homeSearchVisible) { drawerAlpha }
                     val homeGeometry = remember(animatedSurfaceStates, posture, page) {
                         GlassGeometrySignal {
                             listOf("home", homeAlpha(), homeScale(), homeOffset(), homeVisualBlurRadiusDp())
                         }
                     }
-                    val drawerGeometry = remember(animatedSurfaceStates, posture, page) {
+                    val drawerGeometry = remember(animatedSurfaceStates, posture, page, homeSearchVisible) {
                         GlassGeometrySignal {
                             listOf("drawer", drawerAlpha(), drawerScale(), drawerOffset(), drawerBlurRadiusDp())
                         }
@@ -2190,7 +2488,10 @@ internal fun FiiLDALauncher(
                                 },
                             )
                             .then(
-                                if (page == LauncherPage.HOME && activeFolderExpansionSession == null) {
+                                if (page == LauncherPage.HOME &&
+                                    !homeSearchVisible &&
+                                    activeFolderExpansionSession == null
+                                ) {
                                     Modifier
                                 } else {
                                     Modifier.clearAndSetSemantics {}
@@ -2302,7 +2603,7 @@ internal fun FiiLDALauncher(
                                     onPhotoPreview = { widgetId -> photoPreviewWidgetId = widgetId },
                                     onOpenApp = { app ->
                                         selectedPackage = app.packageIdentity()
-                                        if (launchApp(context, app) != AppLaunchResult.STARTED) {
+                                        if (launchApp(context, app, AppLaunchOrigin.activityOptions()) != AppLaunchResult.STARTED) {
                                             onAppLaunchFailure()
                                         }
                                     },
@@ -2435,7 +2736,7 @@ internal fun FiiLDALauncher(
                                 }
                             }
                         }
-                        if (page != LauncherPage.HOME) {
+                        if (page != LauncherPage.HOME || homeSearchVisible) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -2447,16 +2748,24 @@ internal fun FiiLDALauncher(
                         modifier = Modifier
                             .fillMaxSize()
                             .clipToBoundsWithSideMargin(expand = page == LauncherPage.DRAWER || wideDrawerHeld)
-                            .zIndex(if (wideDrawerHeld) 2f else launcherSurfaceLayerZIndex(page, LauncherPage.DRAWER))
+                            .zIndex(
+                                if (wideDrawerHeld || homeSearchVisible) {
+                                    2f
+                                } else {
+                                    launcherSurfaceLayerZIndex(page, LauncherPage.DRAWER)
+                                },
+                            )
                             .then(
-                                if (posture == Posture.INNER_LANDSCAPE) {
+                                if (posture == Posture.INNER_LANDSCAPE || homeSearchVisible) {
                                     Modifier
                                 } else {
                                     Modifier.launcherGlassBaseBackground(FiiLDABlack)
                                 },
                             )
                             .then(
-                                if (page == LauncherPage.DRAWER && activeFolderExpansionSession == null) {
+                                if ((page == LauncherPage.DRAWER || homeSearchVisible) &&
+                                    activeFolderExpansionSession == null
+                                ) {
                                     Modifier
                                 } else {
                                     Modifier.clearAndSetSemantics {}
@@ -2487,7 +2796,11 @@ internal fun FiiLDALauncher(
                                     activeFolderExpansionSession == null &&
                                     drawerSceneVisible,
                                 alpha = drawerSceneAlpha,
-                                zIndex = if (wideDrawerHeld) 2f else launcherSurfaceLayerZIndex(page, LauncherPage.DRAWER),
+                                zIndex = if (wideDrawerHeld || homeSearchVisible) {
+                                    2f
+                                } else {
+                                    launcherSurfaceLayerZIndex(page, LauncherPage.DRAWER)
+                                },
                                 geometryVersion = drawerGeometry,
                             ) {
                             AppDrawer(
@@ -2501,12 +2814,27 @@ internal fun FiiLDALauncher(
                                 allowSearchTargetPickerWhenInactive = showSettingsScreen,
                                 selectedPackage = selectedPackage,
                                 resetRequest = drawerResetRequest,
-                                searchFieldVisible = drawerSearchFieldVisible(
+                                searchFieldVisible = homeSearchVisible || drawerSearchFieldVisible(
                                     navigationVisible = navigationVisible,
                                     searchOpen = drawerSearchOpen,
                                     query = query,
                                 ),
+                                searchOverlay = homeSearchVisible,
                                 searchFocusRequest = drawerSearchFocusRequest,
+                                onDismissSearch = if (navigationVisible) {
+                                    {
+                                        if (homeSearchVisible || drawerSearchFieldVisible(
+                                                navigationVisible = true,
+                                                searchOpen = drawerSearchOpen,
+                                                query = query,
+                                            )
+                                        ) {
+                                            closeDrawerSearch()
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
                                 onQueryChange = { query = it },
                                 onLongPressApp = {
                                     actionApp = it
@@ -2515,7 +2843,7 @@ internal fun FiiLDALauncher(
                                 },
                                 onOpenApp = { app ->
                                     selectedPackage = app.packageIdentity()
-                                    if (launchApp(context, app) != AppLaunchResult.STARTED) {
+                                    if (launchApp(context, app, AppLaunchOrigin.activityOptions()) != AppLaunchResult.STARTED) {
                                         onAppLaunchFailure()
                                     }
                                 },
@@ -2525,7 +2853,7 @@ internal fun FiiLDALauncher(
                             )
                             }
                         }
-                        if (page != LauncherPage.DRAWER) {
+                        if (page != LauncherPage.DRAWER && !homeSearchVisible) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -2587,22 +2915,38 @@ internal fun FiiLDALauncher(
                                 presentation = homePresentation,
                                 selectedHomePage = selectedHomePage,
                                 homePageCount = homePages.count,
-                                searchActive = page == LauncherPage.DRAWER && drawerSearchFieldVisible(
-                                    navigationVisible = true,
-                                    searchOpen = drawerSearchOpen,
-                                    query = query,
-                                ),
+                                searchActive = homeSearchVisible ||
+                                    (page == LauncherPage.DRAWER && drawerSearchFieldVisible(
+                                        navigationVisible = true,
+                                        searchOpen = drawerSearchOpen,
+                                        query = query,
+                                    )),
                                 glassSceneEnabled = activeFolderExpansionSession == null,
                                 glassGeometryVersion = "navigation-$posture-$page-$homePresentation-$navigationBarHeightPx",
                                 onSelect = { destination ->
-                                    navigateToDestination(
-                                        destination = destination,
-                                        withHaptic = true,
-                                        presentation = homePresentation,
-                                        explicitHomeTap = true,
-                                    )
+                                    if (homeSearchVisible) {
+                                        closeDrawerSearch()
+                                        if (destination != LauncherDestination.HOME) {
+                                            navigateToDestination(
+                                                destination = destination,
+                                                withHaptic = true,
+                                                presentation = homePresentation,
+                                                explicitHomeTap = true,
+                                            )
+                                        }
+                                    } else {
+                                        navigateToDestination(
+                                            destination = destination,
+                                            withHaptic = true,
+                                            presentation = homePresentation,
+                                            explicitHomeTap = true,
+                                        )
+                                    }
                                 },
                                 onSearch = { toggleDrawerSearch(homePresentation) },
+                                onBarTouchChanged = { active ->
+                                    navigationBarTouchActive.value = active
+                                },
                             )
                         }
                     }
@@ -2633,7 +2977,8 @@ internal fun FiiLDALauncher(
                         onOpenApp = { app ->
                             folderExpansionSession = session.copy(isOpen = false)
                             selectedPackage = app.packageIdentity()
-                            if (launchApp(context, app) != AppLaunchResult.STARTED) {
+                            AppLaunchOrigin.record(launcherView, session.sourceBounds)
+                            if (launchApp(context, app, AppLaunchOrigin.activityOptions()) != AppLaunchResult.STARTED) {
                                 onAppLaunchFailure()
                             }
                         },

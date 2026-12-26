@@ -307,6 +307,20 @@ internal fun rememberReduceMotion(): Boolean {
 }
 
 /**
+ * The Galaxy A55 pays for a full-screen RenderEffect blur with visible frame drops. Its model
+ * prefix covers the regional variants (SM-A556B, SM-A556E, ...).
+ */
+internal fun shouldSuppressMotionBlur(manufacturer: String, model: String): Boolean =
+    manufacturer.equals("samsung", ignoreCase = true) &&
+        model.uppercase().startsWith("SM-A556")
+
+/** Reads the device identity once; used to keep full-screen motion blur off the Galaxy A55. */
+@Composable
+internal fun rememberSuppressMotionBlur(): Boolean = remember {
+    shouldSuppressMotionBlur(Build.MANUFACTURER, Build.MODEL)
+}
+
+/**
  * Returns null under reduced motion. The list must use [homeFloatViewport] so its scrolling is
  * observed; [isScrollInProgress] keeps the spread open while a drag or fling is running.
  */

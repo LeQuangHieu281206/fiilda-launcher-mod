@@ -1,5 +1,6 @@
 package com.fiilda.launcher
 
+import android.app.ActivityOptions
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -15,14 +16,20 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.Bundle
 import android.os.Process
 import android.os.UserHandle
 import android.os.UserManager
+import android.view.View
 import android.widget.Toast
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.IntRect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** Maximum free-form tile footprint on the home grid: six rows by four columns. */
 internal const val MaxTileRowSpan = 6
@@ -605,15 +612,62 @@ internal fun launcherIntentFor(app: LaunchableApp): Intent =
         .addCategory(Intent.CATEGORY_LAUNCHER)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
 
-internal fun launchApp(context: Context, app: LaunchableApp): AppLaunchResult {
+/**
+ * Last tapped app tile, read synchronously when its app is launched. The platform scales the
+ * opening window up from this rectangle; the system supplies the reverse animation on return.
+ */
+internal object AppLaunchOrigin {
+    private var source: View? = null
+    private var bounds: IntRect? = null
+
+    fun record(source: View, bounds: IntRect) {
+        this.source = source
+        this.bounds = bounds
+    }
+
+    fun activityOptions(): Bundle? {
+        val source = source
+        val bounds = bounds
+        this.source = null
+        this.bounds = null
+        if (source == null || bounds == null || bounds.isEmpty) return null
+        return ActivityOptions.makeScaleUpAnimation(
+            source,
+            bounds.left,
+            bounds.top,
+            bounds.width,
+            bounds.height,
+        ).toBundle()
+    }
+}
+
+/** Tile rectangle in Compose-root coordinates, matching the scale-up animation's source view. */
+internal fun LayoutCoordinates.launchBoundsInRoot(): IntRect? {
+    if (!isAttached) return null
+    return runCatching {
+        val position = positionInRoot()
+        IntRect(
+            left = position.x.roundToInt(),
+            top = position.y.roundToInt(),
+            right = (position.x + size.width).roundToInt(),
+            bottom = (position.y + size.height).roundToInt(),
+        )
+    }.getOrNull()
+}
+
+internal fun launchApp(
+    context: Context,
+    app: LaunchableApp,
+    options: Bundle? = null,
+): AppLaunchResult {
     val result = appLaunchResult {
         if (app.profile != null) {
             val launcherApps = context.getSystemService(LauncherApps::class.java)
                 ?: throw ActivityNotFoundException("LauncherApps unavailable")
             launcherApps.startMainActivity(
-                ComponentName(app.packageName, app.className), app.launchUser(), null, null,
+                ComponentName(app.packageName, app.className), app.launchUser(), null, options,
             )
-        } else context.startActivity(launcherIntentFor(app))
+        } else context.startActivity(launcherIntentFor(app), options)
     }
     if (result != AppLaunchResult.STARTED) {
         Toast.makeText(context, tr("アプリを開けませんでした", "Couldn't open the app"), Toast.LENGTH_SHORT).show()

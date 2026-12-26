@@ -2,6 +2,7 @@ package com.fiilda.launcher
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -383,6 +384,19 @@ class LauncherNavigationTest {
                 selectedHomePage = 0,
             ),
         )
+        assertEquals(
+            LauncherHomeTabAccessibility(
+                contentDescription = "ホーム。検索を表示中",
+                stateDescription = "検索を表示中。タップで検索を閉じる",
+                actionLabel = "検索を閉じる",
+            ),
+            launcherHomeTabAccessibility(
+                presentation = LauncherHomePresentation.PAGER,
+                destination = LauncherDestination.HOME,
+                selectedHomePage = 0,
+                searchOpen = true,
+            ),
+        )
     }
 
     @Test
@@ -412,7 +426,7 @@ class LauncherNavigationTest {
             ),
         )
         assertEquals(
-            100,
+            140,
             launcherSurfaceLayerTargetOffset(
                 visiblePage = LauncherPage.HOME,
                 layer = LauncherPage.DRAWER,
@@ -420,7 +434,7 @@ class LauncherNavigationTest {
             ),
         )
         assertEquals(
-            -100,
+            -140,
             launcherSurfaceLayerTargetOffset(
                 visiblePage = LauncherPage.DRAWER,
                 layer = LauncherPage.HOME,
@@ -434,7 +448,7 @@ class LauncherNavigationTest {
         listOf(Posture.COVER, Posture.INNER_PORTRAIT).forEach { posture ->
             assertEquals(
                 LauncherSurfaceLayerVisualTarget(
-                    offsetPx = 100,
+                    offsetPx = 140,
                     alpha = 1f,
                     scale = 1f,
                     blurRadiusDp = 0f,
@@ -482,7 +496,7 @@ class LauncherNavigationTest {
     fun transparentNarrowSurfaceHidesOnlyTheInactiveLayer() {
         assertEquals(
             LauncherSurfaceLayerVisualTarget(
-                offsetPx = 100,
+                offsetPx = 140,
                 alpha = 0f,
                 scale = 1f,
                 blurRadiusDp = 0f,
@@ -566,6 +580,179 @@ class LauncherNavigationTest {
     }
 
     @Test
+    fun surfaceDragFollowsTheFingerAndClampsAtBothEnds() {
+        val travel = launcherSurfaceTravelDistance(400).toFloat()
+        assertEquals(140f, travel, 0f)
+        assertEquals(0f, launcherSurfaceSlideForDrag(0f, 80f, travel), 0f)
+        assertEquals(60f, launcherSurfaceSlideForDrag(0f, -60f, travel), 0f)
+        assertEquals(travel, launcherSurfaceSlideForDrag(0f, -900f, travel), 0f)
+        assertEquals(70f, launcherSurfaceSlideForDrag(travel, 70f, travel), 0f)
+        assertEquals(0f, launcherSurfaceSlideForDrag(travel, 900f, travel), 0f)
+    }
+
+    @Test
+    fun surfaceReleaseUsesDistanceOrFlingAndSnapsBackOtherwise() {
+        val travel = launcherSurfaceTravelDistance(400).toFloat()
+        val commitDistance = launcherSurfaceCommitDistancePx(travel)
+        // 30% of the 400 px viewport; the surface itself travels 35% of it.
+        assertEquals(120f, commitDistance, 0.01f)
+        assertEquals(
+            LauncherPage.DRAWER,
+            launcherSurfacePageForRelease(
+                startPage = LauncherPage.HOME,
+                slidePx = commitDistance,
+                travelDistancePx = travel,
+                velocityXPxPerSecond = 0f,
+                flingVelocityPxPerSecond = 2000f,
+            ),
+        )
+        assertEquals(
+            LauncherPage.HOME,
+            launcherSurfacePageForRelease(
+                startPage = LauncherPage.HOME,
+                slidePx = commitDistance - 1f,
+                travelDistancePx = travel,
+                velocityXPxPerSecond = 0f,
+                flingVelocityPxPerSecond = 2000f,
+            ),
+        )
+        assertEquals(
+            LauncherPage.DRAWER,
+            launcherSurfacePageForRelease(
+                startPage = LauncherPage.HOME,
+                slidePx = 4f,
+                travelDistancePx = travel,
+                velocityXPxPerSecond = -2000f,
+                flingVelocityPxPerSecond = 1600f,
+            ),
+        )
+        assertEquals(
+            LauncherPage.HOME,
+            launcherSurfacePageForRelease(
+                startPage = LauncherPage.DRAWER,
+                slidePx = travel - commitDistance,
+                travelDistancePx = travel,
+                velocityXPxPerSecond = 0f,
+                flingVelocityPxPerSecond = 2000f,
+            ),
+        )
+        assertEquals(
+            LauncherPage.HOME,
+            launcherSurfacePageForRelease(
+                startPage = LauncherPage.DRAWER,
+                slidePx = travel - 4f,
+                travelDistancePx = travel,
+                velocityXPxPerSecond = 2000f,
+                flingVelocityPxPerSecond = 1600f,
+            ),
+        )
+        assertEquals(
+            LauncherPage.DRAWER,
+            launcherSurfacePageForRelease(
+                startPage = LauncherPage.DRAWER,
+                slidePx = travel - 4f,
+                travelDistancePx = travel,
+                velocityXPxPerSecond = 0f,
+                flingVelocityPxPerSecond = 2000f,
+            ),
+        )
+    }
+
+    @Test
+    fun swipeLeftOpensDrawerOnlyFromTheLastHomePage() {
+        assertEquals(
+            LauncherPage.DRAWER,
+            launcherSwipeDestination(
+                page = LauncherPage.HOME,
+                lastHomePage = true,
+                drawerSearchVisible = false,
+                dragX = -200f,
+                dragY = 10f,
+                minDistancePx = 100f,
+            ),
+        )
+        assertNull(
+            launcherSwipeDestination(
+                page = LauncherPage.HOME,
+                lastHomePage = false,
+                drawerSearchVisible = false,
+                dragX = -200f,
+                dragY = 10f,
+                minDistancePx = 100f,
+            ),
+        )
+        assertNull(
+            launcherSwipeDestination(
+                page = LauncherPage.HOME,
+                lastHomePage = true,
+                drawerSearchVisible = false,
+                dragX = 200f,
+                dragY = 10f,
+                minDistancePx = 100f,
+            ),
+        )
+    }
+
+    @Test
+    fun drawerSwipeRightReturnsHomeUnlessSearchIsVisible() {
+        assertEquals(
+            LauncherPage.HOME,
+            launcherSwipeDestination(
+                page = LauncherPage.DRAWER,
+                lastHomePage = false,
+                drawerSearchVisible = false,
+                dragX = 200f,
+                dragY = 10f,
+                minDistancePx = 100f,
+            ),
+        )
+        assertNull(
+            launcherSwipeDestination(
+                page = LauncherPage.DRAWER,
+                lastHomePage = false,
+                drawerSearchVisible = true,
+                dragX = 200f,
+                dragY = 10f,
+                minDistancePx = 100f,
+            ),
+        )
+        assertNull(
+            launcherSwipeDestination(
+                page = LauncherPage.DRAWER,
+                lastHomePage = false,
+                drawerSearchVisible = false,
+                dragX = -200f,
+                dragY = 10f,
+                minDistancePx = 100f,
+            ),
+        )
+    }
+
+    @Test
+    fun diagonalOrShortDragsKeepTheirOwnScrollGesture() {
+        assertNull(
+            launcherSwipeDestination(
+                page = LauncherPage.HOME,
+                lastHomePage = true,
+                drawerSearchVisible = false,
+                dragX = -120f,
+                dragY = 180f,
+                minDistancePx = 100f,
+            ),
+        )
+        assertNull(
+            launcherSwipeDestination(
+                page = LauncherPage.DRAWER,
+                lastHomePage = false,
+                drawerSearchVisible = false,
+                dragX = 99f,
+                dragY = 4f,
+                minDistancePx = 100f,
+            ),
+        )
+    }
+
+    @Test
     fun currentStableSurfaceLayerAlwaysRendersAboveTheOtherLayer() {
         assertTrue(
             launcherSurfaceLayerZIndex(LauncherPage.HOME, LauncherPage.HOME) >
@@ -603,5 +790,46 @@ class LauncherNavigationTest {
         assertEquals(0f, wideSwitcherLogoAssembly(1f), 0f)
         assertEquals(1f, wideSwitcherHouseProgress(1f), 0f)
         assertTrue(wideSwitcherLogoAssembly(0.5f) > 0f && wideSwitcherHouseProgress(0.5f) > 0f)
+    }
+
+    @Test
+    fun contextBarPillDragFollowsTheFingerAndStopsAtTheTabs() {
+        assertEquals(
+            100f,
+            launcherContextBarPillDragOffset(
+                startOffsetPx = 50f,
+                dragXPx = 50f,
+                stepPx = 100f,
+                lastIndex = 1,
+            ),
+            0f,
+        )
+        assertEquals(
+            0f,
+            launcherContextBarPillDragOffset(
+                startOffsetPx = 0f,
+                dragXPx = -40f,
+                stepPx = 100f,
+                lastIndex = 1,
+            ),
+            0f,
+        )
+        assertEquals(
+            100f,
+            launcherContextBarPillDragOffset(
+                startOffsetPx = 0f,
+                dragXPx = 300f,
+                stepPx = 100f,
+                lastIndex = 1,
+            ),
+            0f,
+        )
+    }
+
+    @Test
+    fun contextBarPillReleaseSnapsToTheNearestTab() {
+        assertEquals(0, launcherContextBarPillTargetIndex(offsetPx = 49f, stepPx = 100f, lastIndex = 1))
+        assertEquals(1, launcherContextBarPillTargetIndex(offsetPx = 51f, stepPx = 100f, lastIndex = 1))
+        assertEquals(0, launcherContextBarPillTargetIndex(offsetPx = 0f, stepPx = 0f, lastIndex = 1))
     }
 }

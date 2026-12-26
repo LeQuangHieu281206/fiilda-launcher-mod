@@ -1,5 +1,6 @@
 package com.fiilda.launcher
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -10,6 +11,8 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
@@ -56,18 +60,24 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -80,9 +90,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.LocalDate
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Shared chrome, tile primitives, and small display helpers. */
@@ -195,6 +207,7 @@ internal fun ContextBar(
     glassGeometryVersion: Any? = null,
     onSelect: (LauncherDestination) -> Unit,
     onSearch: () -> Unit,
+    onBarTouchChanged: (Boolean) -> Unit,
 ) {
     val normalizedSelectedHomePage = selectedHomePage.coerceIn(0, homePageCount.coerceAtLeast(1) - 1)
     val homeTabAccessibility = launcherHomeTabAccessibility(
@@ -202,6 +215,7 @@ internal fun ContextBar(
         destination = destination,
         selectedHomePage = normalizedSelectedHomePage,
         homePageCount = homePageCount,
+        searchOpen = searchActive,
     )
     var appsWave by remember { mutableIntStateOf(0) }
     val scale = contextBarScale(LocalConfiguration.current.screenWidthDp)
@@ -211,51 +225,202 @@ internal fun ContextBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = ContextBarTopPadding),
+            .padding(top = ContextBarTopPadding)
+            // The bar sits on top of the surface-swipe handler. Claim touches that start
+            // here so a pill scrub cannot also drag the whole Home/Apps surface.
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    onBarTouchChanged(true)
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        onBarTouchChanged(false)
+                    }
+                }
+            },
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.Top,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(
+            val tabs = launcherContextDestinations(presentation)
+            val selectedTabIndex = tabs.indexOf(destination).coerceAtLeast(0)
+            val motionEnabled = LocalLauncherGlassMotionEnabled.current
+            val gap = ContextBarCapsulePadding * scale
+            val density = LocalDensity.current
+            val stepPx = with(density) {
+                ((ContextBarTabWidth + ContextBarCapsulePadding) * scale).toPx()
+            }
+            val pillTargetOffset = stepPx * selectedTabIndex
+            val pillTravelPx = stepPx * (tabs.size - 1).coerceAtLeast(1)
+            // A dragged pill is held in pillDragPx and bypasses the spring; releasing it snaps
+            // the spring to the finger position first, so the handoff never jumps.
+            val pillSpring = remember { Animatable(pillTargetOffset) }
+            var pillDragPx by remember { mutableFloatStateOf(Float.NaN) }
+            var pillReleaseRequest by remember { mutableIntStateOf(0) }
+            var pillReleaseTargetPx by remember { mutableFloatStateOf(pillTargetOffset) }
+            val pillDisplayOffset: () -> Float = {
+                val dragged = pillDragPx
+                if (dragged.isNaN()) pillSpring.value else dragged
+            }
+            val currentTabs = rememberUpdatedState(tabs)
+            val currentSelectedTabIndex = rememberUpdatedState(selectedTabIndex)
+            val currentOnSelect = rememberUpdatedState(onSelect)
+            LaunchedEffect(pillTargetOffset, motionEnabled) {
+                // The release effect owns the spring while a drag hands the pill back.
+                if (pillDragPx.isNaN()) {
+                    pillSpring.animateTo(
+                        targetValue = pillTargetOffset,
+                        animationSpec = if (motionEnabled) {
+                            LauncherContextBarPillAnimationSpec
+                        } else {
+                            snap()
+                        },
+                    )
+                }
+            }
+            LaunchedEffect(pillReleaseRequest) {
+                if (pillReleaseRequest == 0) return@LaunchedEffect
+                val dragged = pillDragPx
+                if (!dragged.isNaN()) {
+                    pillSpring.snapTo(dragged)
+                    pillDragPx = Float.NaN
+                }
+                pillSpring.animateTo(
+                    targetValue = pillReleaseTargetPx,
+                    animationSpec = if (motionEnabled) {
+                        LauncherContextBarPillAnimationSpec
+                    } else {
+                        snap()
+                    },
+                )
+            }
+            val dragPill = Modifier.pointerInput(stepPx, motionEnabled) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(
+                        requireUnconsumed = false,
+                        pass = PointerEventPass.Initial,
+                    )
+                    var dragging = false
+                    var settled = false
+                    var dragStartOffset = 0f
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.changes.count { it.pressed } > 1) break
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (dragging) {
+                                    // Consume the release so the tab under the finger does not
+                                    // also count this scrub as a click.
+                                    change.consume()
+                                    val lastIndex = currentTabs.value.lastIndex.coerceAtLeast(0)
+                                    val targetIndex = launcherContextBarPillTargetIndex(
+                                        offsetPx = pillDisplayOffset(),
+                                        stepPx = stepPx,
+                                        lastIndex = lastIndex,
+                                    )
+                                    settled = true
+                                    pillReleaseTargetPx = stepPx * targetIndex
+                                    pillReleaseRequest++
+                                    if (targetIndex != currentSelectedTabIndex.value) {
+                                        currentOnSelect.value(currentTabs.value[targetIndex])
+                                    }
+                                }
+                                break
+                            }
+                            val delta = change.position - down.position
+                            if (!dragging && delta.getDistance() > viewConfiguration.touchSlop) {
+                                if (abs(delta.x) <= abs(delta.y)) break
+                                dragging = true
+                                dragStartOffset = pillDisplayOffset()
+                                pillDragPx = dragStartOffset
+                            }
+                            if (dragging) {
+                                change.consume()
+                                pillDragPx = launcherContextBarPillDragOffset(
+                                    startOffsetPx = dragStartOffset,
+                                    dragXPx = delta.x,
+                                    stepPx = stepPx,
+                                    lastIndex = currentTabs.value.lastIndex,
+                                )
+                            }
+                        }
+                    } finally {
+                        // A cancelled or two-finger gesture must not leave the pill between tabs.
+                        if (dragging && !settled) {
+                            pillReleaseTargetPx = stepPx * currentSelectedTabIndex.value
+                            pillReleaseRequest++
+                        }
+                    }
+                }
+            }
+            Box(
                 modifier = Modifier
                     .contextBarSurface(surfaceCorner, glassSceneEnabled, glassGeometryVersion)
-                    .padding(ContextBarCapsulePadding * scale),
-                horizontalArrangement = Arrangement.spacedBy(ContextBarCapsulePadding * scale),
+                    .padding(ContextBarCapsulePadding * scale)
+                    .then(dragPill),
             ) {
-                launcherContextDestinations(presentation).forEach { tab ->
-                    val active = tab == destination
-                    ContextBarButton(
-                        active = active,
-                        shape = ContextBarTabShape,
-                        role = Role.Tab,
-                        contentDescription = when (tab) {
-                            LauncherDestination.HOME -> homeTabAccessibility.contentDescription
-                            LauncherDestination.DRAWER -> tr("アプリ", "Apps")
-                        },
-                        stateDescription = when (tab) {
-                            LauncherDestination.HOME -> homeTabAccessibility.stateDescription
-                            LauncherDestination.DRAWER -> launcherDrawerTabStateDescription(active)
-                        },
-                        actionLabel = when (tab) {
-                            LauncherDestination.HOME -> homeTabAccessibility.actionLabel
-                            LauncherDestination.DRAWER -> launcherDrawerTabActionLabel(active)
-                        },
-                        onPress = {
-                            if (tab == LauncherDestination.DRAWER) appsWave++
-                            onSelect(tab)
-                        },
-                        modifier = Modifier.size(ContextBarTabWidth * scale, ContextBarTabHeight * scale),
-                    ) { tint ->
-                        ContextBarGlyphIcon(
-                            glyph = when (tab) {
-                                LauncherDestination.HOME -> ContextBarGlyph.HOME
-                                LauncherDestination.DRAWER -> ContextBarGlyph.APPS
-                            },
-                            tint = tint,
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(pillDisplayOffset().roundToInt(), 0) }
+                        .size(ContextBarTabWidth * scale, ContextBarTabHeight * scale)
+                        .graphicsLayer {
+                            // Liquid-glass stretch: widest at the midpoint between tabs and
+                            // back to the tab width at either end, whether dragged or sprung.
+                            val progress = if (pillTravelPx > 0f) {
+                                (pillDisplayOffset() / pillTravelPx).coerceIn(0f, 1f)
+                            } else {
+                                0f
+                            }
+                            val liquid = 4f * progress * (1f - progress)
+                            scaleX = 1f + 0.12f * liquid
+                            scaleY = 1f - 0.04f * liquid
+                            transformOrigin = TransformOrigin.Center
+                        }
+                        .clip(ContextBarTabShape)
+                        .background(FiiLDACyan),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    tabs.forEach { tab ->
+                        val active = tab == destination
+                        ContextBarButton(
                             active = active,
-                            waveKey = appsWave,
-                            modifier = Modifier.size(ContextBarIconSize * scale),
-                        )
+                            shape = ContextBarTabShape,
+                            role = Role.Tab,
+                            contentDescription = when (tab) {
+                                LauncherDestination.HOME -> homeTabAccessibility.contentDescription
+                                LauncherDestination.DRAWER -> tr("アプリ", "Apps")
+                            },
+                            stateDescription = when (tab) {
+                                LauncherDestination.HOME -> homeTabAccessibility.stateDescription
+                                LauncherDestination.DRAWER -> launcherDrawerTabStateDescription(active)
+                            },
+                            actionLabel = when (tab) {
+                                LauncherDestination.HOME -> homeTabAccessibility.actionLabel
+                                LauncherDestination.DRAWER -> launcherDrawerTabActionLabel(active)
+                            },
+                            onPress = {
+                                if (tab == LauncherDestination.DRAWER) appsWave++
+                                onSelect(tab)
+                            },
+                            drawActiveHighlight = false,
+                            modifier = Modifier.size(ContextBarTabWidth * scale, ContextBarTabHeight * scale),
+                        ) { tint ->
+                            ContextBarGlyphIcon(
+                                glyph = when (tab) {
+                                    LauncherDestination.HOME -> ContextBarGlyph.HOME
+                                    LauncherDestination.DRAWER -> ContextBarGlyph.APPS
+                                },
+                                tint = tint,
+                                active = active,
+                                waveKey = appsWave,
+                                modifier = Modifier.size(ContextBarIconSize * scale),
+                            )
+                        }
                     }
                 }
             }
@@ -311,39 +476,54 @@ private fun ContextBarButton(
     stateDescription: String,
     actionLabel: String,
     onPress: () -> Unit,
+    drawActiveHighlight: Boolean = true,
     modifier: Modifier = Modifier,
     content: @Composable (tint: Color) -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    // Selection is a discrete state. Animating each button independently makes the old and new
-    // tabs look pressed together when navigation changes on click release, so only the button
-    // that is physically pressed animates.
-    val tint = when {
-        active -> LocalLauncherPalette.current.accentOn
-        pressed -> FiiLDAInk
-        else -> FiiLDAMuted
-    }
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.94f else 1f,
-        animationSpec = if (!LocalLauncherGlassMotionEnabled.current) {
-            snap()
+    val motionEnabled = LocalLauncherGlassMotionEnabled.current
+    // Selection fades between tabs instead of popping. Only the button that is physically pressed
+    // scales, so the old and new tabs do not look pressed together on click release.
+    val tint by animateColorAsState(
+        targetValue = when {
+            active -> LocalLauncherPalette.current.accentOn
+            pressed -> FiiLDAInk
+            else -> FiiLDAMuted
+        },
+        animationSpec = if (motionEnabled) {
+            tween(LauncherContextBarSelectMs, easing = FastOutSlowInEasing)
         } else {
-            spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMedium,
-            )
+            snap()
+        },
+        label = "context bar tint",
+    )
+    val highlight by animateColorAsState(
+        targetValue = if (drawActiveHighlight && active) FiiLDACyan else Color.Transparent,
+        animationSpec = if (motionEnabled) {
+            tween(LauncherContextBarSelectMs, easing = FastOutSlowInEasing)
+        } else {
+            snap()
+        },
+        label = "context bar highlight",
+    )
+    val scale = animateFloatAsState(
+        targetValue = if (pressed) 0.94f else 1f,
+        animationSpec = when {
+            !motionEnabled -> snap()
+            pressed -> tween(LauncherContextBarPressInMs, easing = FastOutSlowInEasing)
+            else -> tween(LauncherContextBarPressOutMs, easing = FastOutSlowInEasing)
         },
         label = "context bar press scale",
     )
     Box(
         modifier = modifier
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                scaleX = scale.value
+                scaleY = scale.value
             }
             .clip(shape)
-            .background(if (active) FiiLDACyan else Color.Transparent)
+            .background(highlight)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -376,10 +556,19 @@ private fun ContextBarPageDots(
     val accent = FiiLDACyan
     val idle = FiiLDAInk.copy(alpha = 0.35f)
     val motionEnabled = LocalLauncherGlassMotionEnabled.current
+    val dimAlpha by animateFloatAsState(
+        targetValue = if (dimmed) 0.4f else 1f,
+        animationSpec = if (motionEnabled) {
+            tween(LauncherContextBarSelectMs, easing = FastOutSlowInEasing)
+        } else {
+            snap()
+        },
+        label = "page dots dim",
+    )
     Row(
         modifier = Modifier
             .height(ContextBarDotsHeight)
-            .alpha(if (dimmed) 0.4f else 1f)
+            .alpha(dimAlpha)
             .clearAndSetSemantics {},
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -392,11 +581,20 @@ private fun ContextBarPageDots(
                 animationSpec = if (motionEnabled) spring(stiffness = Spring.StiffnessMediumLow) else snap(),
                 label = "page dot width",
             )
+            val color by animateColorAsState(
+                targetValue = if (current) accent else idle,
+                animationSpec = if (motionEnabled) {
+                    tween(LauncherContextBarSelectMs, easing = FastOutSlowInEasing)
+                } else {
+                    snap()
+                },
+                label = "page dot color",
+            )
             Box(
                 modifier = Modifier
                     .size(width = width, height = 5.dp)
                     .clip(CircleShape)
-                    .background(if (current) accent else idle),
+                    .background(color),
             )
         }
     }
